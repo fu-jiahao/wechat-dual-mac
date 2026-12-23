@@ -676,11 +676,54 @@ def add_one():
     launch([chosen])
 
 
+def manager_file():
+    return HOME/'Downloads'/'双开微信.command'
+
+
+def install_manager(source):
+    dest = manager_file()
+    dest.parent.mkdir(mode=0o700,exist_ok=True)
+    require(not dest.parent.is_symlink() and dest.parent.resolve()==HOME.resolve()/'Downloads',
+            '下载目录为链接，已停止安装。请先核对目录。')
+    content = source.read_bytes()
+    if exists(dest):
+        require(not dest.is_symlink() and dest.is_file() and dest.stat().st_nlink==1
+                and dest.stat().st_size==len(content) and dest.read_bytes()==content,
+                f'已保留同名文件 {dest}。请先核对并移走旧文件，再运行命令。')
+        require(os.access(dest,os.X_OK), f'同名文件不能执行，请先移走它再重试  {dest}')
+        print('已安装相同版本，直接打开现有工具。')
+    else:
+        with tempfile.TemporaryDirectory(dir=dest.parent,prefix='.wechat-dual-install-') as d:
+            pending = Path(d)/dest.name
+            pending.write_bytes(content)
+            pending.chmod(0o700)
+            move(pending,dest)
+        print('安装完成。下次从「下载」双击打开，无需再运行网页命令。')
+    return dest
+
+
+def uninstall_manager():
+    path = manager_file()
+    require(Path(sys.argv[1]).absolute()==path and path.is_file() and not path.is_symlink()
+            and path.resolve()==HOME.resolve()/'Downloads'/path.name and path.stat().st_nlink==1,
+            '请从「下载」双击 双开微信.command，再选 u。其他位置的脚本请自行移到废纸篓。')
+    identity = path.lstat()
+    folder = HOME/'.Trash'
+    require(folder.is_dir() and not folder.is_symlink(),'无法访问废纸篓，请在访达中手动移除工具。')
+    print(f'只将以下工具移到废纸篓  {path}')
+    confirm('微信应用、分身和聊天数据全部保留，确认卸载管理工具吗？')
+    require(os.path.samestat(identity,path.lstat()) and identity.st_mtime_ns==path.lstat().st_mtime_ns,
+            '文件已变化，停止卸载。')
+    move(path,folder/f'双开微信-{time.time_ns()}.command')
+    print('已卸载管理工具。所有微信应用和数据都已保留。')
+
+
 def show_locations():
     print('\n文件位置 · 当前 Mac 用户')
     print('  当前脚本  ',Path(sys.argv[1]).absolute())
     print('  用户主目录',HOME)
-    print('  网页命令使用系统临时文件，退出工具后自动删除。')
+    print('  网页命令的安装位置  ',manager_file())
+    print('  按 f 可在访达中选中正在使用的管理工具。')
     print('  废纸篓    ',HOME/'.Trash')
     print('  只显示位置，不要手动删除聊天数据库。')
     ids = sorted(set(installed()).union(data_numbers()))
@@ -733,8 +776,9 @@ def manage_data():
 
 def cli(argv):
     parser = argparse.ArgumentParser(prog='wechat-dual-mac.sh',description='双开微信 · 微信分身管理 · macOS')
-    parser.add_argument('--version', action='version', version='双开微信 1.1.0')
+    parser.add_argument('--version', action='version', version='双开微信 1.2.0')
     sub = parser.add_subparsers(dest='action',required=True)
+    sub.add_parser('install',help='将管理工具安装到下载文件夹并打开菜单')
     sub.add_parser('status',help='显示编号和运行状态')
     sub.add_parser('check',help='临时构建并校验，不安装')
     sub.add_parser('add',help='新增一个分身并打开')
@@ -747,7 +791,11 @@ def cli(argv):
         cmd.add_argument('ids',nargs='+',metavar='ID',help='分身从 2 起，多个用空格分隔')
     args = parser.parse_args(argv)
     action = args.action
-    if action == 'status':
+    if action == 'install':
+        dest = install_manager(Path(sys.argv[1]))
+        sys.argv[1] = str(dest)
+        menu(dest.parent)
+    elif action == 'status':
         status()
     elif action == 'check':
         n = plan()[0]
@@ -790,7 +838,8 @@ def cli(argv):
 
 def menu(folder):
     while True:
-        print('\n双开微信   ·   macOS                         v1.1.0')
+        print('\n双开微信   ·   macOS                         v1.2.0')
+        print(f'  工具位置  {Path(sys.argv[1]).absolute()}')
         print('─'*46)
         status()
         print("""
@@ -798,7 +847,8 @@ def menu(folder):
     9   新增或重建微信
     5   打开已有微信
     6   退出运行中的微信
-    p   查看文件位置 · 在访达中显示
+    p   查看微信应用和聊天文件位置
+    f   在访达中显示管理工具
 
   分身管理
     1   刷新状态
@@ -810,6 +860,8 @@ def menu(folder):
     3   移除指定应用 · 保留数据
     4   移除全部分身应用 · 保留数据
     c   清理分身数据 · 包含聊天记录
+
+    u   卸载管理工具 · 保留微信和聊天数据
 
     8   退出工具 · 微信继续运行
 """)
@@ -827,6 +879,11 @@ def menu(folder):
                 cli({'4':['remove','all'],'9':['add'],'v':['verify','all']}[choice])
             elif choice == 'c':
                 manage_data()
+            elif choice == 'u':
+                uninstall_manager()
+                return
+            elif choice == 'f':
+                run('open','-R',Path(sys.argv[1]).absolute())
             elif choice == 'p':
                 show_locations()
             elif choice in ('3','5','6','7'):
@@ -843,7 +900,7 @@ def menu(folder):
                 ids = select_rows(label,slots,allow_all=True)
                 args = [action]
                 if choice == '7':
-                    icons = sorted((folder/'icon').rglob('*.icns'))
+                    icons = sorted((folder/'icon').rglob('*.icns')) if folder != HOME/'Downloads' else []
                     for i,path in enumerate(icons,1):
                         print(f'  [{i}]  {path.name}')
                     item = input('输入图标序号或 .icns 路径 > ').strip()
