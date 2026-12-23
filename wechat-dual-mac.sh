@@ -93,12 +93,49 @@ def containers(n):
             LIB/'Group Containers'/('group.'+key)]
 
 
-def available(n):
+def occupied(n):
     key = identifier(n)
     reserved = [app(n), HOME/'Applications'/app(n).name, *containers(n),
                 LIB/'Preferences'/(key+'.plist'), LIB/'Caches'/key,
                 LIB/'Group Containers'/('5A4RE8SF68.'+key)]
-    return not any(exists(p) for p in reserved) and not any((LIB/'Containers').glob(key+'.*'))
+    reserved.extend((LIB/'Containers').glob(key+'.*'))
+    return [p for p in dict.fromkeys(reserved) if exists(p)]
+
+
+def available(n):
+    return not occupied(n)
+
+
+def data_numbers():
+    # 只看目录名，不遍历聊天文件。严格匹配，微信 2 和微信 20 互不影响。
+    keys = set()
+    for folder, prefix, suffix in [
+        ('Containers', BASE_ID, r'(?:\..+)?'),
+        ('Group Containers', 'group.'+BASE_ID, ''),
+        ('Group Containers', '5A4RE8SF68.'+BASE_ID, ''),
+        ('Preferences', BASE_ID, r'\.plist'),
+        ('Caches', BASE_ID, ''),
+    ]:
+        for path in (LIB/folder).glob(prefix+'*'):
+            match = re.fullmatch(re.escape(prefix)+r'([1-9][0-9]*)'+suffix,path.name)
+            if match and int(match[1]) >= 2:
+                keys.add(int(match[1]))
+    return sorted(keys)
+
+
+def remaining(n):
+    return [p for p in occupied(n) if p not in containers(n) and p != app(n)]
+
+
+def show_result(n):
+    if available(n):
+        print(f'{title(n)} 的编号已释放。')
+    elif exists(app(n)):
+        print(f'{title(n)} 应用仍在，编号不变。')
+    else:
+        print(f'{title(n)} 的编号仍被保留，请查看以下位置。')
+        for path in occupied(n):
+            print('  ',path)
 
 
 def inspect_app(path, n):
@@ -135,7 +172,7 @@ def active(n, paths):
 
 
 def idle(n):
-    require(not active(n, processes()), f'请先退出{title(n)}，再操作')
+    require(not active(n, processes()), f'请先选 6 退出{title(n)}，或切到该微信按 ⌘Q 后再试')
 
 
 def plan(count=None):
@@ -332,7 +369,16 @@ def move(source,dest,swap=False):
         raise OSError(code,os.strerror(code),str(dest))
 
 
-def create(numbers):
+def restore_state(n):
+    idle(n)
+    require(not exists(app(n)) and not remaining(n),f'{title(n)} 有同名应用或其他占用，请按 p 查看')
+    data = data_targets(n)
+    require(containers(n)[0] in data, f'{title(n)} 缺少主数据目录，无法重建。请按 p 查看')
+    runtime_check(app(n), n, processes())
+    return [(path,path.stat().st_ino) for path in data]
+
+
+def create(numbers,restore=False):
     if not numbers:
         print('已达到目标数量，保留现有应用。')
         return
@@ -340,11 +386,18 @@ def create(numbers):
     build = inspect_app(app(0),0)['CFBundleVersion']
     if build != '270692':
         print(f'构建号 {build} 未实测，请先核对兼容性。')
-    confirm('创建 '+', '.join(map(title,numbers)))
+    old = {}
+    if restore:
+        old = {n:restore_state(n) for n in numbers}
+        print('只重新安装应用，沿用保留的数据目录。聊天能否恢复取决于微信，请先备份。')
+    confirm(('重建 ' if restore else '创建 ')+', '.join(map(title,numbers)))
     for n in numbers:
         with tempfile.TemporaryDirectory(dir=APPS,prefix='.wechat-dual-mac-') as d:
             path = prepare(n,Path(d))
-            require(available(n), f'编号 {n} 已被占用')
+            if restore:
+                require(old[n]==restore_state(n), '原数据目录已变化，已停止重建')
+            else:
+                require(available(n), f'编号 {n} 已被占用')
             move(path,app(n))
             print(f'已创建 {app(n)}')
 
@@ -431,49 +484,81 @@ def data_targets(n):
 def trash(selection):
     folder = HOME/'.Trash'
     require(folder.is_dir() and not folder.is_symlink(),'无法使用当前用户废纸篓')
-    for n,path in selection:
-        require(n >= 2, '禁止移除主微信')
-        idle(n)
-        if path == app(n):
-            inspect_app(path,n)
-        else:
-            require(path in data_targets(n),'数据目录已变化')
-        stamp = str(time.time_ns())
-        name = f'{path.stem}-{stamp}.app' if path.suffix == '.app' else f'{path.name}-{stamp}'
-        dst = folder/name
-        move(path,dst)
-        print(f'已移入废纸篓 {dst.name}')
+    moved = []
+    try:
+        for n,path,identity in selection:
+            require(n >= 2, '禁止移除主微信')
+            idle(n)
+            if path == app(n):
+                inspect_app(path,n)
+            else:
+                require(path in data_targets(n),'数据目录已变化')
+            require(os.path.samestat(identity,path.lstat()), '目标已变化，请重新选择')
+            stamp = str(time.time_ns())
+            name = f'{path.stem}-{stamp}.app' if path.suffix == '.app' else f'{path.name}-{stamp}'
+            dst = folder/name
+            move(path,dst)
+            moved.append((n,path,dst))
+    except (Exception, KeyboardInterrupt):
+        for n,path,dst in reversed(moved):
+            try:
+                move(dst,path)
+                print(f'已撤回本次移动  {path}')
+            except OSError:
+                print(f'无法自动还原。请保留废纸篓中的 {dst} ，原位置为 {path}')
+        raise
+    for n,path,dst in moved:
+        print(f'已移入废纸篓  {dst}')
 
 
 def remove(numbers):
     if not numbers:
         print('没有分身应用。')
         return
+    entries = []
     for n in numbers:
         require(n >= 2,'不能移除原版')
         idle(n)
         inspect_app(app(n),n)
-    confirm('只将以下应用移入废纸篓，保留数据 '+', '.join(map(title,numbers)))
-    trash([(n,app(n)) for n in numbers])
-    print('如需另行清理本地记录，请用 clean 加编号。')
+        entries.append((n,app(n),app(n).lstat()))
+    confirm('只移除应用，保留本地数据和已有数据占用的编号  '+', '.join(map(title,numbers)))
+    trash(entries)
+    for n in numbers:
+        show_result(n)
+    if any(not available(n) for n in numbers):
+        print('按 9 可保留数据重建，按 c 可选择清理剩余数据。')
 
 
-def clean(numbers):
+def clean(numbers,include_app=False):
     selection = []
     for n in numbers:
         require(n >= 2 and not exists(HOME/'Applications'/app(n).name),'请先核对同名应用')
+        idle(n)
         if exists(app(n)):
             inspect_app(app(n),n)
-        idle(n)
-        selection.extend((n,p) for p in data_targets(n))
+            if include_app:
+                selection.append((n,app(n),app(n).lstat()))
+        targets = data_targets(n)
+        selection.extend((n,p,p.lstat()) for p in targets)
+        for extra in remaining(n):
+            print(f'未确认归属，不会移动，仍会占用编号  {extra}')
     if not selection:
-        print('未发现可清理的分身容器。')
+        print('未发现可清理的分身数据。')
         return
-    for _,path in selection:
-        print(path)
-    confirm('这些目录包含本地聊天记录、文件和设置，请先备份。将全部移入废纸篓',
-            'CLEAN '+' '.join(map(str,numbers)))
+    for n,path,_ in selection:
+        print(f'  {title(n)}  {path}')
+    names = '、'.join(title(n) for n in numbers)
+    print(f'将移入废纸篓  {names} 的本地聊天记录、文件和设置。请先备份。')
+    if include_app:
+        print('所选分身应用也将一起移走。')
+    elif any(exists(app(n)) for n in numbers):
+        print('应用保留。再次启动时微信会重新创建数据目录，编号不变。')
+    confirm('只处理上方列出的目标，不清空废纸篓','CLEAN '+' '.join(map(str,numbers)))
     trash(selection)
+    for n in numbers:
+        show_result(n)
+    if 0 in installed():
+        print(f'下一个全新分身将使用 {title(plan()[0])}。其他分身不会改名。')
 
 
 def validate_icon(icon):
@@ -511,19 +596,144 @@ def replace_icon(n,icon):
         print(f'已替换{title(n)} 的图标，重新打开后查看。')
 
 
+def row(n,slots,paths,selectable=True):
+    if n in slots:
+        state = '运行中' if active(n,paths) else '已退出'
+    else:
+        state = '应用已移除 · 仅剩数据' if not exists(app(n)) else '应用异常，请先核对'
+    if n:
+        count = sum(exists(p) for p in containers(n))
+        if count:
+            state += f' · {count} 个数据目录'
+        if remaining(n):
+            state += ' · 其他占用，按 p 查看'
+    if selectable:
+        return f'  [{n}]  {title(n)}    {state}'
+    if n in slots:
+        info = inspect_app(app(n),n)
+        state += f" · {info.get('CFBundleShortVersionString','')} ({info.get('CFBundleVersion','')})"
+    return f'  {title(n)}    {state}'
+
+
 def status():
     paths = processes()
     slots = installed()
-    for n in slots:
-        info = inspect_app(app(n),n)
-        state = '运行中' if active(n,paths) else '未运行'
-        print(f'[{n}] {title(n):<8}  {state}  {info["CFBundleShortVersionString"]} ({info["CFBundleVersion"]})')
-    print(f'共 {len(slots)} 个应用，运行中 {sum(active(n,paths) for n in slots)} 个。')
+    saved = set(data_numbers())
+    for n in sorted(set(slots).union(saved)):
+        print(row(n,slots,paths,False))
+    if 0 not in slots:
+        print('未找到主微信。请检查 /Applications/WeChat.app')
+    if saved-set(slots):
+        print('  有保留数据。按 9 查看重建选项，按 c 查看清理选项。')
+
+
+def select_rows(label, candidates, multiple=True, allow_all=False):
+    if not candidates:
+        print(f'{label} · 暂无可选项目')
+        raise Cancelled()
+    print(f'\n{label}')
+    slots, paths = installed(), processes()
+    for n in candidates:
+        print(row(n,slots,paths))
+    example = candidates[0]
+    if len(candidates)>1 and multiple:
+        print(f'  多选示例  {example} {candidates[1]}')
+    if allow_all:
+        print('  输入 all 选择以上全部' + ('，包括主微信' if 0 in candidates else ''))
+    tokens = input(f'输入方括号里的数字，例如 {example}。直接回车返回 > ').replace('，',' ').replace(',',' ').split()
+    if not tokens:
+        raise Cancelled()
+    if allow_all and tokens == ['all']:
+        return list(candidates)
+    selected = list(dict.fromkeys(number(t,0 in candidates) for t in tokens))
+    require((multiple or len(selected)==1) and all(n in candidates for n in selected),
+            '请按上方列表选择，不能填写操作菜单的数字。')
+    return selected
+
+
+def add_one():
+    fresh = plan()[0]
+    saved = [n for n in data_numbers() if not exists(app(n))]
+    options = []
+    for n in saved:
+        if exists(containers(n)[0]) and not remaining(n):
+            options.append(n)
+        else:
+            print(f'{title(n)} 仍有其他文件占用。按 p 查看，无法直接重建。')
+    if options:
+        print('\n发现已移除应用的旧分身，原数据仍在。')
+        for n in options:
+            print(f'  [{n}]  重建 {title(n)}，保留原数据')
+        print(f'  [{fresh}]  新建 {title(fresh)}，不使用旧数据')
+        choice = input('输入要使用的微信编号，直接回车返回 > ').strip()
+        if not choice:
+            raise Cancelled()
+        chosen = number(choice)
+        require(chosen in options+[fresh], '请选择上方列出的微信编号')
+    else:
+        chosen = fresh
+    create([chosen],restore=chosen!=fresh)
+    launch([chosen])
+
+
+def show_locations():
+    print('\n文件位置 · 当前 Mac 用户')
+    print('  当前脚本  ',Path(sys.argv[1]).absolute())
+    print('  用户主目录',HOME)
+    print('  网页命令使用系统临时文件，退出工具后自动删除。')
+    print('  废纸篓    ',HOME/'.Trash')
+    print('  只显示位置，不要手动删除聊天数据库。')
+    ids = sorted(set(installed()).union(data_numbers()))
+    if not ids:
+        return
+    n = select_rows('查看哪个微信的位置？',ids,multiple=False)[0]
+    root = LIB/'Containers'/identifier(n)
+    locations = [('应用程序',app(n)),('聊天文件',root/'Data/Documents/xwechat_files'),
+                 ('数据目录',root),('应用缓存',root/'Data/Library/Caches')]
+    if n:
+        locations.extend(zip(('文件扩展','分享扩展','共享目录'),containers(n)[1:]))
+        locations.extend(('其他占用',p) for p in remaining(n))
+    print(f'\n{title(n)} · 默认位置')
+    choices = {}
+    for label,path in locations:
+        present = exists(path) and not path.is_symlink()
+        if present:
+            choices[str(len(choices)+1)] = path
+        mark = f'[{len(choices)}]' if present else '[-]'
+        print(f'  {mark}  {label}  {path}' + ('' if present else '（不存在或为链接）'))
+    if choices:
+        key = input('输入位置前的数字，在访达中显示。直接回车返回 > ').strip()
+        if key:
+            require(key in choices,'请选择存在的位置')
+            run('open','-R',choices[key])
+
+
+def manage_data():
+    ids = data_numbers()
+    if not ids:
+        print('没有发现分身数据。主微信不会列入清理范围。')
+        return
+    print('\n清理会移走本地聊天记录。只清缓存请用微信自带的存储管理。')
+    numbers = select_rows('要处理哪个分身的数据？',ids)
+    for n in numbers:
+        idle(n)
+    include_app = False
+    if any(exists(app(n)) for n in numbers):
+        print('  [1]  只清数据，保留应用和编号')
+        print('  [2]  同时移走应用和数据，释放编号')
+        how = input('选择清理方式，直接回车返回 > ').strip()
+        if not how:
+            raise Cancelled()
+        require(how in ('1','2'),'请选择 1 或 2')
+        include_app = how=='2'
+    else:
+        print('应用已移除。清理完成后会检查编号能否复用。')
+    clean(numbers,include_app)
 
 
 def cli(argv):
     parser = argparse.ArgumentParser(prog='wechat-dual-mac.sh',description='双开微信 · 微信分身管理 · macOS')
-    parser.add_argument('--version', action='version', version='双开微信 1.0.0')
+    parser.add_argument('--version', action='version', version='双开微信 1.1.0')
     sub = parser.add_subparsers(dest='action',required=True)
     sub.add_parser('status',help='显示编号和运行状态')
     sub.add_parser('check',help='临时构建并校验，不安装')
@@ -546,11 +756,14 @@ def cli(argv):
         print(f'微信 {n} 临时构建、签名和隔离检查通过，未安装、未启动。')
     elif action == 'create':
         require(2 <= args.total <= 20,'总数请输入 2 到 20')
-        create(plan(args.total))
-    elif action == 'add':
-        numbers = plan()
+        numbers = plan(args.total)
+        if numbers:
+            for n in data_numbers():
+                if n < max(numbers) and not exists(app(n)):
+                    print(f'{title(n)} 保留了数据，批量新增会跳过它。按 9 可单独重建。')
         create(numbers)
-        launch(numbers)
+    elif action == 'add':
+        add_one()
     elif action == 'clean':
         clean(list(dict.fromkeys(number(t) for t in args.ids)))
     else:
@@ -577,11 +790,29 @@ def cli(argv):
 
 def menu(folder):
     while True:
-        print('\n双开微信  ·  微信分身管理  ·  macOS')
+        print('\n双开微信   ·   macOS                         v1.1.0')
+        print('─'*46)
         status()
-        print('1 查看状态    2 补足总数    3 移除指定分身    4 恢复单开')
-        print('5 打开实例    6 退出实例    7 更换图标        8 退出工具')
-        print('9 新增并打开  v 校验分身    c 清理指定分身数据')
+        print("""
+  常用操作
+    9   新增或重建微信
+    5   打开已有微信
+    6   退出运行中的微信
+    p   查看文件位置 · 在访达中显示
+
+  分身管理
+    1   刷新状态
+    2   按总数批量新增
+    7   更换分身图标
+    v   检查分身和更新设置
+
+  移除与清理
+    3   移除指定应用 · 保留数据
+    4   移除全部分身应用 · 保留数据
+    c   清理分身数据 · 包含聊天记录
+
+    8   退出工具 · 微信继续运行
+""")
         choice = input('选择 > ').strip().lower()
         if choice in ('8','q'):
             return
@@ -589,24 +820,40 @@ def menu(folder):
             continue
         try:
             if choice == '2':
-                cli(['create',input('总数含原版（2–20）> ').strip()])
+                total = input('想要几个微信？含主微信，例如填 3 表示主微信和两个分身 > ').strip()
+                if total:
+                    cli(['create',total])
             elif choice in ('4','9','v'):
                 cli({'4':['remove','all'],'9':['add'],'v':['verify','all']}[choice])
-            elif choice in ('3','5','6','7','c'):
-                args = [{'3':'remove','5':'open','6':'stop','7':'icon','c':'clean'}[choice]]
+            elif choice == 'c':
+                manage_data()
+            elif choice == 'p':
+                show_locations()
+            elif choice in ('3','5','6','7'):
+                action,label = {'3':('remove','只移除应用，保留数据'),
+                                '5':('open','打开哪个微信？'),
+                                '6':('stop','退出哪个微信？'),
+                                '7':('icon','更换哪个分身的图标？')}[choice]
+                slots = installed()
+                if choice in ('3','7'):
+                    slots = [n for n in slots if n]
+                if choice == '6':
+                    paths = processes()
+                    slots = [n for n in slots if active(n,paths)]
+                ids = select_rows(label,slots,allow_all=True)
+                args = [action]
                 if choice == '7':
                     icons = sorted((folder/'icon').rglob('*.icns'))
                     for i,path in enumerate(icons,1):
-                        print(f'{i}  {path.name}')
+                        print(f'  [{i}]  {path.name}')
                     item = input('输入图标序号或 .icns 路径 > ').strip()
+                    if not item:
+                        continue
                     if item.isdecimal():
                         require(1 <= int(item) <= len(icons),'图标序号无效')
                         item = str(icons[int(item)-1])
                     args.append(item)
-                hint = '（0 主微信，all 含主微信）' if choice in ('5','6') else '（仅分身）'
-                ids = input('编号用空格分隔'+hint+' > ').split()
-                if ids:
-                    cli(args+ids)
+                cli(args+list(map(str,ids)))
             else:
                 print('请选择菜单中的操作。')
         except (Cancelled,SystemExit):
